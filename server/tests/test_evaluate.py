@@ -169,6 +169,89 @@ async def test_llm_grader_asks_model_with_rubric(monkeypatch):
     assert "be kind" in seen["prompt"] and "the gold" in seen["prompt"]
 
 
+def test_usage_cost_prefers_reported_provider_cost(monkeypatch):
+    class Usage:
+        reported_cost = {"judge": 0.0123}
+        usage_metadata = {"judge": {"input_tokens": 10, "output_tokens": 5}}
+
+    monkeypatch.setattr(
+        evaluate, "cost_for_usage", lambda *_: pytest.fail("should not price twice")
+    )
+    assert evaluate._usage_cost(Usage(), "judge") == (0.0123, [])
+
+
+@pytest.mark.parametrize("charge", [0.0123, 0.0, None])
+def test_eval_accounts_for_grader_without_token_counts(
+    tmp_workspace, fake_llm, tmp_path, capsys, monkeypatch, charge
+):
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, LLMResult
+
+    class Judge:
+        def with_structured_output(self, schema):
+            return self
+
+        async def ainvoke(self, messages, config):
+            message = AIMessage(content="ok", response_metadata={"model_name": "judge"})
+            response = LLMResult(
+                generations=[[ChatGeneration(message=message)]],
+                llm_output={"token_usage": {"cost": charge}},
+            )
+            config["callbacks"][0].on_llm_end(response)
+            return evaluate.Verdict(passed=True, reason="ok")
+
+    monkeypatch.setattr(evaluate, "build_model", lambda settings: Judge())
+    path = _setup(tmp_path, LINEAR_YAML, grader="{llm: {model: openai/judge}}", golds=("x",))
+    code, result = _eval_json(capsys, str(path))
+    assert code == 0
+    assert result["gradingCost"] == charge
+    pipeline = result["nodes"]["draft"]["avgCost"]
+    assert pipeline == pytest.approx(0.001)
+    if charge is None:
+        assert result["costPerSuccess"] is result["totalCost"] is None
+        assert result["unpricedModels"] == ["openai/judge"]
+    else:
+        assert result["totalCost"] == result["costPerSuccess"] == pytest.approx(pipeline + charge)
+
+
+def test_report_keeps_grading_cost_separate_from_pipeline_nodes():
+    results = [
+        {
+            "passed": True,
+            "status": "done",
+            "cost": 0.004,
+            "gradingCost": 0.0123,
+            "tokens": 20,
+            "visits": [{"node": "answer", "tokens": 20, "cost": 0.004, "route": None}],
+            "unpricedModels": [],
+            "unpricedGraderModels": [],
+            "item": 0,
+            "runId": "run-1",
+            "answer": "answer",
+            "gold": "answer",
+        }
+    ]
+
+    report = evaluate.report(results, 1)
+
+    assert report["pipelineCost"] == pytest.approx(0.004)
+    assert report["gradingCost"] == pytest.approx(0.0123)
+    assert report["totalCost"] == pytest.approx(0.0163)
+    assert report["nodes"]["answer"]["avgCost"] == pytest.approx(0.004)
+    assert "grading: $0.012300" in evaluate.render_report(report, "demo")
+    assert "grading" in evaluate.render_compare(
+        {
+            "a": report,
+            "b": report,
+            "paired": {"aWins": 0, "bWins": 0, "ties": 1},
+            "pValue": 1.0,
+            "noise": True,
+        },
+        "A",
+        "B",
+    )
+
+
 # ── compare ────────────────────────────────────────────────────────────────────
 
 
