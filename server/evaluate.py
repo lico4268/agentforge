@@ -15,7 +15,8 @@ import workspace
 from archfile import ArchError, _split_model
 from events import FileEventEmitter
 from graphs.compile import PASSTHROUGH_TYPES
-from models import ModelSettings, build_model
+from models import ModelSettings, build_model, cost_for_usage
+from nodes.llm_step import UsageCostHandler
 from runner import resume_run, start_run, summarize, usd
 
 MAX_RESUMES = 20  # a checkpoint inside a loop is answered again each pass
@@ -53,7 +54,7 @@ def make_grader(spec):
     if isinstance(spec, str):
         fn = GRADERS[spec]
 
-        async def grade(answer, gold, task):
+        async def grade(answer, gold, task, *, usage_cb: UsageCostHandler | None = None):
             return fn(answer, gold)
 
         return grade
@@ -64,16 +65,38 @@ def make_grader(spec):
         Verdict
     )
 
-    # ponytail: grading calls are not counted in the report's cost
-    async def grade(answer, gold, task):
+    async def grade(answer, gold, task, *, usage_cb: UsageCostHandler | None = None):
         prompt = (
             f"Grade the answer.\n\n## Task\n{task}\n\n## Reference answer\n{gold}\n\n"
             f"## Answer\n{answer}\n\n## Rubric\n{llm.get('rubric') or 'Matches the reference.'}"
         )
-        verdict = await judge.ainvoke([HumanMessage(content=prompt)])
+        messages = [HumanMessage(content=prompt)]
+        if usage_cb is None:
+            verdict = await judge.ainvoke(messages)
+        else:
+            verdict = await judge.ainvoke(messages, config={"callbacks": [usage_cb]})
         return verdict.passed
 
     return grade
+
+
+def _usage_cost(usage_cb: UsageCostHandler, judge_model: str) -> tuple[float | None, list[str]]:
+    """Price a judge invocation, including providers that report only USD."""
+    reported = usage_cb.reported_cost
+    metadata = usage_cb.usage_metadata
+    if not reported and not metadata:
+        return None, [judge_model]
+    cost = sum(reported.values())
+    unpriced: list[str] = []
+    for model, usage in metadata.items():
+        if model in reported:
+            continue
+        call_cost = cost_for_usage(model, usage["input_tokens"], usage["output_tokens"])
+        if call_cost is None:
+            unpriced.append(model)
+        else:
+            cost += call_cost
+    return (None if unpriced else cost), unpriced
 
 
 def load_eval(text: str, yaml_path: Path) -> dict:
@@ -158,7 +181,16 @@ async def run_eval(
                 default_model=default_model,
             )
             answer = summary["result"]
-            passed = status == "done" and await grade(answer, item["gold"], item["task"])
+            judge_ran = status == "done" and isinstance(spec["grader"], dict)
+            grading_usage = UsageCostHandler() if judge_ran else None
+            passed = status == "done" and await grade(
+                answer, item["gold"], item["task"], usage_cb=grading_usage
+            )
+            grading_cost, unpriced_grader_models = (
+                _usage_cost(grading_usage, spec["grader"]["llm"]["model"])
+                if grading_usage is not None
+                else (0.0, [])
+            )
             results.append(
                 {
                     "item": i,
@@ -169,8 +201,10 @@ async def run_eval(
                     "gold": item["gold"],
                     "tokens": summary["totalTokens"],
                     "cost": summary["totalCost"],
+                    "gradingCost": grading_cost,
                     "visits": summary["visits"],
                     "unpricedModels": summary["unpricedModels"],
+                    "unpricedGraderModels": unpriced_grader_models,
                 }
             )
     return report(results, len(items))
@@ -183,7 +217,9 @@ def _sum(costs):
 def report(results: list[dict], n_items: int) -> dict:
     runs = len(results) or 1
     passed = sum(r["passed"] for r in results)
-    total_cost = _sum([r["cost"] for r in results])
+    pipeline_cost = _sum([r["cost"] for r in results])
+    grading_cost = _sum([r["gradingCost"] for r in results])
+    total_cost = _sum([pipeline_cost, grading_cost])
     nodes: dict[str, dict] = {}
     routes: Counter = Counter()
     for r in results:
@@ -202,10 +238,14 @@ def report(results: list[dict], n_items: int) -> dict:
         "paused": sum(r["status"] == "paused" for r in results),
         "errors": errors,
         "errorRate": errors / runs,
+        "pipelineCost": pipeline_cost,
+        "gradingCost": grading_cost,
         "totalCost": total_cost,
         "costPerSuccess": total_cost / passed if passed and total_cost is not None else None,
         "avgTokens": sum(r["tokens"] for r in results) / runs,
-        "unpricedModels": sorted({m for r in results for m in r["unpricedModels"]}),
+        "unpricedModels": sorted(
+            {m for r in results for m in r["unpricedModels"] + r["unpricedGraderModels"]}
+        ),
         "nodes": {
             k: {
                 "avgTokens": v["tokens"] / runs,
@@ -225,9 +265,10 @@ def render_report(r: dict, title: str) -> str:
         f"errors {r['errors']} ({r['errorRate']:.1%})",
         f"cost {usd(r['totalCost'])} total, {usd(r['costPerSuccess'])} per success, "
         f"{r['avgTokens']:.0f} tok/run",
+        f"grading: {usd(r['gradingCost'])}",
     ]
     if r["unpricedModels"]:
-        lines.append(f"cost unknown (no price for {', '.join(r['unpricedModels'])})")
+        lines.append(f"cost unknown (missing price or usage for {', '.join(r['unpricedModels'])})")
     w = max([len(k) for k in r["nodes"]] + [4])
     lines.append(f"{'node':<{w}}  {'avg tok':>8}  avg cost")
     for k, v in r["nodes"].items():
@@ -308,6 +349,7 @@ def render_compare(c: dict, name_a: str, name_b: str) -> str:
         ("success", _pct(a), _pct(b)),
         ("cost/success", usd(a["costPerSuccess"]), usd(b["costPerSuccess"])),
         ("total cost", usd(a["totalCost"]), usd(b["totalCost"])),
+        ("grading", usd(a["gradingCost"]), usd(b["gradingCost"])),
         ("avg tok/run", f"{a['avgTokens']:.0f}", f"{b['avgTokens']:.0f}"),
         ("paused", str(a["paused"]), str(b["paused"])),
         ("errors", str(a["errors"]), str(b["errors"])),
@@ -330,7 +372,7 @@ def render_compare(c: dict, name_a: str, name_b: str) -> str:
     lines.append(f"paired: A wins {pr['aWins']}, B wins {pr['bWins']}, ties {pr['ties']}")
     unpriced = sorted({*a["unpricedModels"], *b["unpricedModels"]})
     if unpriced:
-        lines.append(f"cost unknown (no price for {', '.join(unpriced)})")
+        lines.append(f"cost unknown (missing price or usage for {', '.join(unpriced)})")
     if c["noise"]:
         lines.append(
             f"warning: the success-rate difference is within noise (p={c['pValue']:.2f}, "
