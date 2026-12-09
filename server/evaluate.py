@@ -265,7 +265,7 @@ def render_report(r: dict, title: str) -> str:
         f"errors {r['errors']} ({r['errorRate']:.1%})",
         f"cost {usd(r['totalCost'])} total, {usd(r['costPerSuccess'])} per success, "
         f"{r['avgTokens']:.0f} tok/run",
-        f"grading: {usd(r['gradingCost'])}",
+        f"pipeline {usd(r['pipelineCost'])}, grading: {usd(r['gradingCost'])}",
     ]
     if r["unpricedModels"]:
         lines.append(f"cost unknown (missing price or usage for {', '.join(r['unpricedModels'])})")
@@ -349,6 +349,7 @@ def render_compare(c: dict, name_a: str, name_b: str) -> str:
         ("success", _pct(a), _pct(b)),
         ("cost/success", usd(a["costPerSuccess"]), usd(b["costPerSuccess"])),
         ("total cost", usd(a["totalCost"]), usd(b["totalCost"])),
+        ("pipeline", usd(a["pipelineCost"]), usd(b["pipelineCost"])),
         ("grading", usd(a["gradingCost"]), usd(b["gradingCost"])),
         ("avg tok/run", f"{a['avgTokens']:.0f}", f"{b['avgTokens']:.0f}"),
         ("paused", str(a["paused"]), str(b["paused"])),

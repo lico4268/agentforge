@@ -105,7 +105,8 @@ eval:
 
 `agentforge eval <file.yaml> [--limit N] [--checkpoint <label>] [--model provider/model] [--json]`
 runs every item and prints the success rate, cost per success, per-node average tokens and
-cost, and branch-label counts. A run that pauses at a checkpoint counts as a failure unless
+cost, and branch-label counts. Totals include an LLM grader's calls; the pipeline and grading
+costs are also shown on their own. A run that pauses at a checkpoint counts as a failure unless
 `--checkpoint <label>` answers every pause with that label. Each item is a normal run:
 `agentforge show <run_id>` works on the failed ones it lists.
 
@@ -140,9 +141,10 @@ numbers only: with few items, cost is the reliable signal.
 7. When the flow will be reused, measure it: `agentforge eval` on a small dataset (`--limit 5`
    first). Report success rate and cost per success, not a single run. To make it cheaper, change
    one thing and `agentforge compare`; adopt the cheaper variant if the success rate did not drop.
-8. Report the result and the per-node cost to the user. `$?` with `cost unknown (no price for <model>)`
-   means that model has no price: say so rather than reporting $0. OpenRouter models report their
-   own cost; for others, add the price to `models.pricing` in `config.yaml`.
+8. Report the result and the per-node cost to the user. `$?` with
+   `cost unknown (missing price or usage for <model>)` means that model has no price or its
+   provider sent no usage: say so rather than reporting $0. OpenRouter models report their own
+   cost; for others, add the price to `models.pricing` in `config.yaml`.
 
 Run long pipelines with a long Bash timeout or in the background: a killed run stays
 `running` and cannot be resumed.

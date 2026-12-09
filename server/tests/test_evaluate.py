@@ -238,7 +238,7 @@ def test_report_keeps_grading_cost_separate_from_pipeline_nodes():
     assert report["gradingCost"] == pytest.approx(0.0123)
     assert report["totalCost"] == pytest.approx(0.0163)
     assert report["nodes"]["answer"]["avgCost"] == pytest.approx(0.004)
-    assert "grading: $0.012300" in evaluate.render_report(report, "demo")
+    assert "pipeline $0.004000, grading: $0.012300" in evaluate.render_report(report, "demo")
     assert "grading" in evaluate.render_compare(
         {
             "a": report,
